@@ -198,17 +198,30 @@ impl ControlPhiAnalysis {
     /// Is the flat-dominance-violating use of a value defined in
     /// `def_block` at `use_block` justified continuation-sensitively?
     ///
-    /// True iff both blocks lie outside every region body and
-    /// `def_block` dominates `use_block` in the summary-edge
-    /// augmented graph: every realizable path to the use then passes
-    /// the definition. (Uses *inside* a body must be flat-dominated:
-    /// the body executes in every context.)
+    /// True iff `def_block` lies outside every region body and
+    /// dominates `use_block` in the summary-edge augmented graph:
+    /// every realizable path to the use then passes the definition.
+    ///
+    /// The use may lie *inside* a body (of a downstream region): the
+    /// augmented graph keeps callsite→entry edges and body-internal
+    /// edges, so its dominance is exactly the "every realizable path
+    /// into this body, under every one of its labels, has executed
+    /// the definition" condition — which is what a context-oblivious
+    /// body requires. Definitions inside a body are still rejected:
+    /// paths through their region are summarized away, so their
+    /// dominance would be under-defined; body-defined values must
+    /// flow out through resume arguments instead.
     pub fn justify_use(&self, def_block: Block, use_block: Block) -> bool {
         if !def_block.is_valid() || !use_block.is_valid() {
             return false;
         }
-        let in_body = |b: Block| self.body_region.get(b.index()).copied().flatten().is_some();
-        if in_body(def_block) || in_body(use_block) {
+        let def_in_body = self
+            .body_region
+            .get(def_block.index())
+            .copied()
+            .flatten()
+            .is_some();
+        if def_in_body {
             return false;
         }
         domtree::dominates(&self.aug_idom, def_block, use_block)

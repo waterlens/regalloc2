@@ -901,6 +901,100 @@ fn arm_param_is_sibling_label_payload() {
     }
 }
 
+/// A payload of region A whose use lies *inside* region B's body
+/// (chained regions; the SpiderMonkey shape): the use is legal —
+/// every realizable path into B's body, under both of B's labels,
+/// passed A's label-1 callsite — and liveness routes it as a payload
+/// of A and a context-universal value of B.
+#[test]
+fn payload_used_inside_downstream_body() {
+    for mode in BOTH_MODES {
+        let mut b = TestFunc::builder();
+        let b0 = b.block();
+        let b1 = b.block(); // cs A label 0
+        let b2 = b.block(); // cs A label 1, defines the payload
+        let b3 = b.block(); // body A (entry == dispatch)
+        let b5 = b.block(); // arm A0: exits without the payload
+        let b6 = b.block(); // arm A1: continues into region B
+        let b7 = b.block(); // cs B label 0
+        let b8 = b.block(); // cs B label 1
+        let b9 = b.block(); // body B (entry == dispatch): uses the payload
+        let b10 = b.block(); // arm B0
+        let b11 = b.block(); // arm B1
+
+        let ka = b.vreg(RegClass::Int);
+        let kb = b.vreg(RegClass::Int);
+        let p = b.vreg(RegClass::Int);
+        let k = b.vreg(RegClass::Int);
+        let kc = b.vreg(RegClass::Int);
+        let kd = b.vreg(RegClass::Int);
+        let k2 = b.vreg(RegClass::Int);
+        let t = b.vreg(RegClass::Int);
+        let x = b.vreg(RegClass::Int);
+        let y = b.vreg(RegClass::Int);
+
+        b.branch(b0);
+        b.edge(b0, b1, &[]);
+        b.edge(b0, b2, &[]);
+
+        b.inst(b1, &[Operand::reg_def(ka)]);
+        b.branch(b1);
+        b.edge(b1, b3, &[ka]);
+
+        b.inst(b2, &[Operand::reg_def(kb)]);
+        b.inst(b2, &[Operand::reg_def(p)]);
+        b.branch(b2);
+        b.edge(b2, b3, &[kb]);
+
+        b.params(b3, &[k]);
+        b.branch(b3);
+        b.edge(b3, b5, &[]);
+        b.edge(b3, b6, &[]);
+
+        b.ret(b5, &[]);
+
+        b.branch(b6);
+        b.edge(b6, b7, &[]);
+        b.edge(b6, b8, &[]);
+
+        b.inst(b7, &[Operand::reg_def(kc)]);
+        b.branch(b7);
+        b.edge(b7, b9, &[kc]);
+
+        b.inst(b8, &[Operand::reg_def(kd)]);
+        b.branch(b8);
+        b.edge(b8, b9, &[kd]);
+
+        b.params(b9, &[k2]);
+        // The payload use inside B's body: legal because every
+        // realizable path here (under either of B's labels) came
+        // through A's label-1 callsite.
+        b.inst(
+            b9,
+            &[
+                Operand::reg_def(t),
+                Operand::reg_use(k2),
+                Operand::reg_use(p),
+            ],
+        );
+        b.branch(b9);
+        b.edge(b9, b10, &[t]);
+        b.edge(b9, b11, &[t]);
+
+        b.params(b10, &[x]);
+        b.ret(b10, &[Operand::reg_use(x)]);
+
+        b.params(b11, &[y]);
+        b.ret(b11, &[Operand::reg_use(y)]);
+
+        b.region(b3, b3, &[b3], &[(b1, 0), (b2, 1)], &[(0, b5), (1, b6)]);
+        b.region(b9, b9, &[b9], &[(b7, 0), (b8, 1)], &[(0, b10), (1, b11)]);
+
+        let f = b.finish();
+        run_and_check(&f, &env(8), mode).unwrap();
+    }
+}
+
 /// A payload-shaped use *below the merge* of two arms is not
 /// dominated by either arm and must be rejected by the SSA validator.
 #[test]
