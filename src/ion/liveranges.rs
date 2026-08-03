@@ -398,11 +398,7 @@ impl<'a, F: Function> Env<'a, F> {
                         _ => {
                             // Validation guarantees entry preds are
                             // callsites; be conservative otherwise.
-                            control_phi.filter_foreign_payloads(
-                                region,
-                                u32::MAX,
-                                &mut filtered,
-                            );
+                            control_phi.filter_foreign_payloads(region, u32::MAX, &mut filtered);
                         }
                     }
                     self.ctx.liveouts[pred.index()].union_with(&filtered)

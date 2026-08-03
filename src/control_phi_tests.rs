@@ -364,9 +364,17 @@ fn basic_shape_sanity_check_inst_numbering() {
     // defining/using instructions of the payloads.
     for &(v, def, use_) in &[shape.p1, shape.q1] {
         let dops = f.inst_operands(def);
-        assert!(dops.iter().any(|o| o.vreg() == v), "bad def index for {}", v);
+        assert!(
+            dops.iter().any(|o| o.vreg() == v),
+            "bad def index for {}",
+            v
+        );
         let uops = f.inst_operands(use_);
-        assert!(uops.iter().any(|o| o.vreg() == v), "bad use index for {}", v);
+        assert!(
+            uops.iter().any(|o| o.vreg() == v),
+            "bad use index for {}",
+            v
+        );
     }
 }
 

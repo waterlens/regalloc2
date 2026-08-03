@@ -394,13 +394,14 @@ impl ControlPhiAnalysis {
                 }
                 maps.callsites_of_label.entry(label).or_default().push(cs);
                 if func.block_succs(cs) != &[region.entry] {
-                    return Err(err("callsite must have the region entry as unique successor"));
+                    return Err(err(
+                        "callsite must have the region entry as unique successor",
+                    ));
                 }
             }
 
             // Entry preds must be exactly the callsites.
-            let callsite_set: FxHashSet<Block> =
-                region.callsites.iter().map(|&(b, _)| b).collect();
+            let callsite_set: FxHashSet<Block> = region.callsites.iter().map(|&(b, _)| b).collect();
             let pred_set: FxHashSet<Block> =
                 func.block_preds(region.entry).iter().copied().collect();
             if callsite_set != pred_set {

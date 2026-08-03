@@ -800,14 +800,16 @@ impl<'a, F: Function> Checker<'a, F> {
     fn build_nodes(&mut self) {
         let control_phi = &self.control_phi;
         let labels_for_block = |block: Block| -> SmallVec<[Option<u32>; 4]> {
-            match control_phi.body_region.get(block.index()).copied().flatten() {
+            match control_phi
+                .body_region
+                .get(block.index())
+                .copied()
+                .flatten()
+            {
                 Some(r) => {
                     let region = &control_phi.regions[r as usize];
-                    let mut labels: SmallVec<[Option<u32>; 4]> = region
-                        .callsites_of_label
-                        .keys()
-                        .map(|&l| Some(l))
-                        .collect();
+                    let mut labels: SmallVec<[Option<u32>; 4]> =
+                        region.callsites_of_label.keys().map(|&l| Some(l)).collect();
                     labels.sort_unstable();
                     labels
                 }
@@ -855,8 +857,7 @@ impl<'a, F: Function> Checker<'a, F> {
                         if arm_labels.iter().any(|&(ar, _)| ar == r) {
                             // succ is an arm of this region: the edge
                             // is realizable only under its own label.
-                            let mine =
-                                arm_labels.iter().any(|&(ar, al)| ar == r && al == label);
+                            let mine = arm_labels.iter().any(|&(ar, al)| ar == r && al == label);
                             return if mine { Some((succ, None)) } else { None };
                         }
                     }
