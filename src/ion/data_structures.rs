@@ -448,6 +448,10 @@ impl core::ops::IndexMut<VReg> for VRegs {
 pub struct Ctx {
     pub(crate) cfginfo: CFGInfo,
     pub(crate) cfginfo_ctx: CFGInfoCtx,
+    pub(crate) control_phi: crate::control_phi::ControlPhiAnalysis,
+    /// Payload roles `(region, vreg)` that liveness proved unsound in
+    /// the current attempt; consumed by `ion::run`'s retry loop.
+    pub(crate) control_phi_demotions: Vec<(u32, u32)>,
     pub(crate) liveins: Vec<IndexSet>,
     pub(crate) liveouts: Vec<IndexSet>,
     pub(crate) blockparam_outs: Vec<BlockparamOut>,

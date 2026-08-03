@@ -95,10 +95,11 @@
 
 #![allow(dead_code)]
 
+use crate::control_phi::ControlPhiAnalysis;
 use crate::{
-    Allocation, AllocationKind, Block, Edit, Function, FxHashMap, FxHashSet, Inst, InstOrEdit,
-    InstPosition, MachineEnv, Operand, OperandConstraint, OperandKind, OperandPos, Output, PReg,
-    PRegSet, VReg,
+    Allocation, AllocationKind, Block, ControlPhiMode, Edit, Function, FxHashMap, FxHashSet, Inst,
+    InstOrEdit, InstPosition, MachineEnv, Operand, OperandConstraint, OperandKind, OperandPos,
+    Output, PReg, PRegSet, RegAllocError, VReg,
 };
 use alloc::vec::Vec;
 use alloc::{format, vec};
@@ -172,6 +173,9 @@ pub enum CheckerError {
         op: Operand,
         alloc: Allocation,
         range: Range<usize>,
+    },
+    ControlPhi {
+        err: RegAllocError,
     },
 }
 
@@ -720,14 +724,23 @@ pub(crate) enum CheckerInst {
     },
 }
 
+/// A node of the checker's dataflow graph: a block, together with the
+/// continuation label under which it is analyzed. Blocks inside a
+/// control-phi body have one node per label of their region; all
+/// other blocks have a single node with `None`.
+type CheckerNode = (Block, Option<u32>);
+
 #[derive(Debug)]
 pub struct Checker<'a, F: Function> {
     f: &'a F,
-    bb_in: FxHashMap<Block, CheckerState>,
+    bb_in: FxHashMap<CheckerNode, CheckerState>,
     bb_insts: FxHashMap<Block, Vec<CheckerInst>>,
     edge_insts: FxHashMap<(Block, Block), Vec<CheckerInst>>,
     machine_env: &'a MachineEnv,
     stack_pregs: PRegSet,
+    mode: ControlPhiMode,
+    control_phi: ControlPhiAnalysis,
+    control_phi_error: Option<RegAllocError>,
 }
 
 impl<'a, F: Function> Checker<'a, F> {
@@ -735,21 +748,34 @@ impl<'a, F: Function> Checker<'a, F> {
     /// info immediately.  The client should call the `add_*()`
     /// methods to add abstract instructions to each BB before
     /// invoking `run()` to check for errors.
+    ///
+    /// If the function declares control-phi regions, the checker
+    /// assumes they were allocated in the default
+    /// [`ControlPhiMode`]; use [`Checker::new_with_mode`] to match a
+    /// non-default `RegallocOptions::control_phi_mode`.
     pub fn new(f: &'a F, machine_env: &'a MachineEnv) -> Checker<'a, F> {
-        let mut bb_in = FxHashMap::default();
+        Self::new_with_mode(f, machine_env, ControlPhiMode::default())
+    }
+
+    /// Create a new checker, matching the given control-phi payload
+    /// mode used at allocation time. The control-phi analysis itself
+    /// is computed in [`Checker::prepare`], which learns the
+    /// allocator's payload demotions from the [`Output`].
+    pub fn new_with_mode(
+        f: &'a F,
+        machine_env: &'a MachineEnv,
+        mode: ControlPhiMode,
+    ) -> Checker<'a, F> {
         let mut bb_insts = FxHashMap::default();
         let mut edge_insts = FxHashMap::default();
 
         for block in 0..f.num_blocks() {
             let block = Block::new(block);
-            bb_in.insert(block, Default::default());
             bb_insts.insert(block, vec![]);
             for &succ in f.block_succs(block) {
                 edge_insts.insert((block, succ), vec![]);
             }
         }
-
-        bb_in.insert(f.entry_block(), CheckerState::default());
 
         let mut stack_pregs = PRegSet::empty();
         for &preg in &machine_env.fixed_stack_slots {
@@ -758,11 +784,103 @@ impl<'a, F: Function> Checker<'a, F> {
 
         Checker {
             f,
-            bb_in,
+            bb_in: FxHashMap::default(),
             bb_insts,
             edge_insts,
             machine_env,
             stack_pregs,
+            mode,
+            control_phi: ControlPhiAnalysis::default(),
+            control_phi_error: None,
+        }
+    }
+
+    /// Build the dataflow node universe once the control-phi
+    /// analysis is known.
+    fn build_nodes(&mut self) {
+        let control_phi = &self.control_phi;
+        let labels_for_block = |block: Block| -> SmallVec<[Option<u32>; 4]> {
+            match control_phi.body_region.get(block.index()).copied().flatten() {
+                Some(r) => {
+                    let region = &control_phi.regions[r as usize];
+                    let mut labels: SmallVec<[Option<u32>; 4]> = region
+                        .callsites_of_label
+                        .keys()
+                        .map(|&l| Some(l))
+                        .collect();
+                    labels.sort_unstable();
+                    labels
+                }
+                None => smallvec![None],
+            }
+        };
+
+        let mut nodes: Vec<CheckerNode> = Vec::new();
+        for block in 0..self.f.num_blocks() {
+            let block = Block::new(block);
+            for label in labels_for_block(block) {
+                nodes.push((block, label));
+            }
+        }
+        for node in nodes {
+            self.bb_in.insert(node, Default::default());
+        }
+
+        // The entry starts from a concrete empty state (not `Top`):
+        // `Top` marks nodes not yet reached by the analysis, which
+        // are neither propagated from nor checked.
+        self.bb_in
+            .insert((self.f.entry_block(), None), CheckerState::initial());
+    }
+
+    /// Determine the dataflow node reached over CFG edge
+    /// `block`→`succ` when leaving the node `(block, label)`, or
+    /// `None` if the edge does not exist in the given continuation
+    /// context (a dispatch→arm edge of a foreign label).
+    fn succ_node(&self, block: Block, label: Option<u32>, succ: Block) -> Option<CheckerNode> {
+        let cp = &self.control_phi;
+        if !cp.active() {
+            return Some((succ, None));
+        }
+        let block_region = cp.body_region.get(block.index()).copied().flatten();
+        let succ_region = cp.body_region.get(succ.index()).copied().flatten();
+        match block_region {
+            Some(r) => {
+                let label = label.expect("body node must carry a continuation label");
+                if succ_region == Some(r) {
+                    return Some((succ, Some(label)));
+                }
+                if cp.regions[r as usize].dispatch == block {
+                    if let Some(arm_labels) = cp.arm_labels.get(&succ) {
+                        if arm_labels.iter().any(|&(ar, _)| ar == r) {
+                            // succ is an arm of this region: the edge
+                            // is realizable only under its own label.
+                            let mine =
+                                arm_labels.iter().any(|&(ar, al)| ar == r && al == label);
+                            return if mine { Some((succ, None)) } else { None };
+                        }
+                    }
+                    // Non-arm successor of the dispatch (e.g. a
+                    // default target): reachable in any context.
+                    return Some((succ, None));
+                }
+                // Abnormal exit from a non-dispatch body block:
+                // reachable in any context.
+                Some((succ, None))
+            }
+            None => {
+                if let Some(sr) = succ_region {
+                    // Entering a body: only callsite→entry edges are
+                    // valid (validation enforces this shape).
+                    if let Some(&(csr, l)) = cp.callsite_label.get(&block) {
+                        if csr == sr && cp.regions[sr as usize].entry == succ {
+                            return Some((succ, Some(l)));
+                        }
+                    }
+                    return None;
+                }
+                Some((succ, None))
+            }
         }
     }
 
@@ -770,6 +888,55 @@ impl<'a, F: Function> Checker<'a, F> {
     /// and allocation results.
     pub fn prepare(&mut self, out: &Output) {
         trace!("checker: out = {:?}", out);
+
+        // Compute the control-phi analysis, mirroring the
+        // allocator's final classification (including its payload
+        // demotions).
+        let demoted: crate::FxHashSet<(u32, u32)> =
+            out.control_phi_demotions.iter().copied().collect();
+        match ControlPhiAnalysis::compute(self.f, self.mode, &demoted) {
+            Ok(a) => self.control_phi = a,
+            Err(e) => {
+                self.control_phi = ControlPhiAnalysis::default();
+                self.control_phi_error = Some(e);
+            }
+        }
+        self.build_nodes();
+
+        // In packed control-phi mode, the allocator transfers each
+        // payload into a per-slot carrier ("π") vreg over the
+        // callsite→entry edge and back over the dispatch→arm edge.
+        // Mirror those transfers as symbolic renames, exactly like
+        // blockparam parallel moves.
+        if self.control_phi.mode == ControlPhiMode::Packed {
+            let mut cs_moves: FxHashMap<(Block, Block), Vec<(VReg, VReg)>> = FxHashMap::default();
+            let mut arm_moves: FxHashMap<(Block, Block), Vec<(VReg, VReg)>> = FxHashMap::default();
+            for (&v, entries) in &self.control_phi.payload {
+                for e in entries {
+                    let region = &self.control_phi.regions[e.region as usize];
+                    let arm = region.arm_of_label[&e.label];
+                    let payload = VReg::new(v as usize, e.class);
+                    let pi = VReg::new(e.pi_vreg as usize, e.class);
+                    for &callsite in &region.callsites_of_label[&e.label] {
+                        cs_moves
+                            .entry((callsite, region.entry))
+                            .or_default()
+                            .push((pi, payload));
+                    }
+                    arm_moves
+                        .entry((region.dispatch, arm))
+                        .or_default()
+                        .push((payload, pi));
+                }
+            }
+            for (edge, mut moves) in cs_moves.into_iter().chain(arm_moves) {
+                moves.sort_unstable_by_key(|&(d, s)| (d.vreg(), s.vreg()));
+                if let Some(insts) = self.edge_insts.get_mut(&edge) {
+                    insts.push(CheckerInst::ParallelMove { moves });
+                }
+            }
+        }
+
         let mut last_inst = None;
         for block in 0..self.f.num_blocks() {
             let block = Block::new(block);
@@ -841,33 +1008,56 @@ impl<'a, F: Function> Checker<'a, F> {
 
     /// Perform the dataflow analysis to compute checker state at each BB entry.
     fn analyze(&mut self) {
-        let mut queue = Vec::new();
-        let mut queue_set = FxHashSet::default();
+        let mut queue: Vec<CheckerNode> = Vec::new();
+        let mut queue_set: FxHashSet<CheckerNode> = FxHashSet::default();
 
-        // Put every block in the queue to start with, to ensure
+        // Put every node in the queue to start with, to ensure
         // everything is visited even if the initial state remains
         // `Top` after preds update it.
         //
-        // We add blocks in reverse order so that when we process
+        // We add nodes in reverse block order so that when we process
         // back-to-front below, we do our initial pass in input block
         // order, which is (usually) RPO order or at least a
         // reasonable visit order.
-        for block in (0..self.f.num_blocks()).rev() {
-            let block = Block::new(block);
-            queue.push(block);
-            queue_set.insert(block);
+        let mut nodes: Vec<CheckerNode> = self.bb_in.keys().copied().collect();
+        nodes.sort_unstable_by_key(|&(b, l)| (b.index(), l));
+        for &node in nodes.iter().rev() {
+            queue.push(node);
+            queue_set.insert(node);
         }
 
-        while let Some(block) = queue.pop() {
-            queue_set.remove(&block);
-            let mut state = self.bb_in.get(&block).cloned().unwrap();
-            trace!("analyze: block {} has state {:?}", block.index(), state);
+        while let Some(node) = queue.pop() {
+            queue_set.remove(&node);
+            let (block, label) = node;
+            let mut state = self.bb_in.get(&node).cloned().unwrap();
+            // A node still at `Top` has not been reached by any real
+            // predecessor contribution yet. Processing it would
+            // fabricate a near-empty state (via `become_defined`) and
+            // poison successors through the intersection meet — a
+            // state the monotone-decreasing analysis could never
+            // recover from. Skip it; it is re-enqueued when a real
+            // contribution arrives (or stays `Top` if unreachable in
+            // this context).
+            if matches!(state, CheckerState::Top) {
+                continue;
+            }
+            trace!(
+                "analyze: block {} label {:?} has state {:?}",
+                block.index(),
+                label,
+                state
+            );
             for inst in self.bb_insts.get(&block).unwrap() {
                 state.update(inst);
                 trace!("analyze: inst {:?} -> state {:?}", inst, state);
             }
 
             for &succ in self.f.block_succs(block) {
+                let Some(succ_node) = self.succ_node(block, label, succ) else {
+                    // Edge not realizable in this continuation
+                    // context.
+                    continue;
+                };
                 let mut new_state = state.clone();
                 for edge_inst in self.edge_insts.get(&(block, succ)).unwrap() {
                     new_state.update(edge_inst);
@@ -879,13 +1069,13 @@ impl<'a, F: Function> Checker<'a, F> {
                     );
                 }
 
-                let cur_succ_in = self.bb_in.get(&succ).unwrap();
+                let cur_succ_in = self.bb_in.get(&succ_node).unwrap();
                 trace!(
-                    "meeting state {:?} for block {} with state {:?} for block {}",
+                    "meeting state {:?} for block {} with state {:?} for node {:?}",
                     new_state,
                     block.index(),
                     cur_succ_in,
-                    succ.index()
+                    succ_node,
                 );
                 new_state.meet_with(cur_succ_in);
                 let changed = &new_state != cur_succ_in;
@@ -893,14 +1083,14 @@ impl<'a, F: Function> Checker<'a, F> {
 
                 if changed {
                     trace!(
-                        "analyze: block {} state changed from {:?} to {:?}; pushing onto queue",
-                        succ.index(),
+                        "analyze: node {:?} state changed from {:?} to {:?}; pushing onto queue",
+                        succ_node,
                         cur_succ_in,
                         new_state
                     );
-                    self.bb_in.insert(succ, new_state);
-                    if queue_set.insert(succ) {
-                        queue.push(succ);
+                    self.bb_in.insert(succ_node, new_state);
+                    if queue_set.insert(succ_node) {
+                        queue.push(succ_node);
                     }
                 }
             }
@@ -912,7 +1102,15 @@ impl<'a, F: Function> Checker<'a, F> {
     /// for errors.
     fn find_errors(&self) -> Result<(), CheckerErrors> {
         let mut errors = vec![];
-        for (block, input) in &self.bb_in {
+        if let Some(err) = &self.control_phi_error {
+            errors.push(CheckerError::ControlPhi { err: err.clone() });
+        }
+        for ((block, _label), input) in &self.bb_in {
+            // Nodes never reached by the analysis (unreachable in
+            // their continuation context) have nothing to check.
+            if matches!(input, CheckerState::Top) {
+                continue;
+            }
             let mut state = input.clone();
             for inst in self.bb_insts.get(block).unwrap() {
                 if let Err(e) = state.check(InstPosition::Before, inst, self) {
@@ -957,7 +1155,23 @@ impl<'a, F: Function> Checker<'a, F> {
             let bb = Block::new(bb);
             trace!("block{}:", bb.index());
             let insts = self.bb_insts.get(&bb).unwrap();
-            let mut state = self.bb_in.get(&bb).unwrap().clone();
+            // For tracing, print the state of the no-label node if it
+            // exists, else the lowest-label node (body blocks).
+            let mut node = (bb, None);
+            if !self.bb_in.contains_key(&node) {
+                let mut labels: Vec<Option<u32>> = self
+                    .bb_in
+                    .keys()
+                    .filter(|&&(b, _)| b == bb)
+                    .map(|&(_, l)| l)
+                    .collect();
+                labels.sort_unstable();
+                let Some(&first) = labels.first() else {
+                    continue;
+                };
+                node = (bb, first);
+            }
+            let mut state = self.bb_in.get(&node).unwrap().clone();
             print_state(&state);
             for inst in insts {
                 match inst {

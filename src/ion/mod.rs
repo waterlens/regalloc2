@@ -13,7 +13,7 @@
 //! Backtracking register allocator. See doc/DESIGN.md for details of
 //! its design.
 
-use crate::ssa::validate_ssa;
+use crate::ssa::validate_ssa_with_control_phi;
 use crate::{Function, MachineEnv, PReg, RegAllocError, RegClass, VecExt};
 pub(crate) mod data_structures;
 pub use data_structures::Ctx;
@@ -76,6 +76,7 @@ impl<'a, F: Function> Env<'a, F> {
         ctx.output.debug_locations.clear();
         ctx.output.edits.clear();
         ctx.output.stats = Stats::default();
+        ctx.output.control_phi_demotions.clear();
 
         Self { func, env, ctx }
     }
@@ -111,16 +112,39 @@ pub fn run<F: Function>(
     ctx: &mut Ctx,
     enable_annotations: bool,
     enable_ssa_checker: bool,
+    control_phi_mode: crate::ControlPhiMode,
 ) -> Result<(), RegAllocError> {
     ctx.cfginfo.init(func, &mut ctx.cfginfo_ctx)?;
 
-    if enable_ssa_checker {
-        validate_ssa(func, &ctx.cfginfo)?;
-    }
+    // Control-phi payload classification is validated against the
+    // final (pass-B) liveness: a payload live-in at its own region's
+    // entry is realizably live through the body under another label
+    // and must be handled flatly instead. Demote such roles and
+    // retry; each round strictly shrinks the payload set, so this
+    // terminates.
+    let mut demoted: crate::FxHashSet<(u32, u32)> = crate::FxHashSet::default();
+    let mut env = loop {
+        ctx.control_phi =
+            crate::control_phi::ControlPhiAnalysis::compute(func, control_phi_mode, &demoted)?;
 
-    ctx.annotations_enabled = enable_annotations;
-    let mut env = Env::new(func, mach_env, ctx);
-    env.init()?;
+        if enable_ssa_checker && demoted.is_empty() {
+            validate_ssa_with_control_phi(func, &ctx.cfginfo, &ctx.control_phi)?;
+        }
+
+        ctx.annotations_enabled = enable_annotations;
+        let mut env = Env::new(func, mach_env, ctx);
+        match env.init() {
+            Ok(()) => break env,
+            Err(RegAllocError::ControlPhi(_)) if !env.ctx.control_phi_demotions.is_empty() => {
+                let new: alloc::vec::Vec<(u32, u32)> =
+                    core::mem::take(&mut env.ctx.control_phi_demotions);
+                drop(env);
+                demoted.extend(new);
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    };
 
     let mut edits = env.run()?;
 
@@ -128,6 +152,9 @@ pub fn run<F: Function>(
         env.dump_results();
     }
 
+    let mut demoted: alloc::vec::Vec<(u32, u32)> = demoted.into_iter().collect();
+    demoted.sort_unstable();
+    ctx.output.control_phi_demotions = demoted;
     ctx.output.edits.extend(edits.drain_edits());
 
     Ok(())

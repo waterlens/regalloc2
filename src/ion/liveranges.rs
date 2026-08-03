@@ -132,6 +132,21 @@ impl<'a, F: Function> Env<'a, F> {
                 },
             );
         }
+        // Create internal carrier ("π") vregs for packed control-phi
+        // regions. These never appear in operands; their liveness is
+        // driven purely by the synthetic transfer tables.
+        for i in 0..self.ctx.control_phi.pis.len() {
+            let class = self.ctx.control_phi.pis[i].class;
+            let idx = self.func.num_vregs() + i;
+            self.ctx.vregs.add(
+                VReg::new(idx, class),
+                VRegData {
+                    ranges: LiveRangeList::new_in(self.ctx.bump()),
+                    blockparam: Block::invalid(),
+                    class: Some(class),
+                },
+            );
+        }
         // Create allocations too.
         for inst in 0..self.func.num_insts() {
             let start = self.output.allocs.len() as u32;
@@ -282,6 +297,7 @@ impl<'a, F: Function> Env<'a, F> {
 
         // Run a worklist algorithm to precisely compute liveins and
         // liveouts.
+        let control_phi = core::mem::take(&mut self.ctx.control_phi);
         let mut workqueue = core::mem::take(&mut self.ctx.scratch_workqueue);
         let mut workqueue_set = core::mem::take(&mut self.ctx.scratch_workqueue_set);
         workqueue_set.clear();
@@ -312,6 +328,15 @@ impl<'a, F: Function> Env<'a, F> {
                 }
             }
 
+            // Include synthetic control-phi transfers (payload→π at
+            // callsites, π→payload at dispatches) in the live set,
+            // exactly like outgoing blockparams.
+            if let Some(outs) = control_phi.outs.get(&block) {
+                for out in outs {
+                    live.set(out.from_vreg as usize, true);
+                }
+            }
+
             for inst in insns.iter().rev() {
                 for pos in &[OperandPos::Late, OperandPos::Early] {
                     for op in self.func.inst_operands(inst) {
@@ -339,8 +364,52 @@ impl<'a, F: Function> Env<'a, F> {
                 self.observe_vreg_class(blockparam);
             }
 
+            // Kill synthetic control-phi "params": π vregs at region
+            // entries, payload vregs at arms. These receive their
+            // values over the corresponding edges, exactly like
+            // blockparams.
+            if let Some(kills) = control_phi.kills.get(&block) {
+                for &v in kills {
+                    live.set(v as usize, false);
+                }
+            }
+
+            // In ambient mode, payload liveness at a region entry
+            // must not leak into foreign callsites: filter each
+            // predecessor's contribution by its callsite label.
+            let ambient_entry_region = if control_phi.active() {
+                control_phi
+                    .entry_region
+                    .get(block.index())
+                    .copied()
+                    .flatten()
+                    .filter(|_| control_phi.mode == crate::ControlPhiMode::Ambient)
+            } else {
+                None
+            };
+
             for &pred in self.func.block_preds(block) {
-                if self.ctx.liveouts[pred.index()].union_with(&live) {
+                let changed = if let Some(region) = ambient_entry_region {
+                    let mut filtered = live.clone();
+                    match control_phi.callsite_label.get(&pred) {
+                        Some(&(r, label)) if r == region => {
+                            control_phi.filter_foreign_payloads(region, label, &mut filtered);
+                        }
+                        _ => {
+                            // Validation guarantees entry preds are
+                            // callsites; be conservative otherwise.
+                            control_phi.filter_foreign_payloads(
+                                region,
+                                u32::MAX,
+                                &mut filtered,
+                            );
+                        }
+                    }
+                    self.ctx.liveouts[pred.index()].union_with(&filtered)
+                } else {
+                    self.ctx.liveouts[pred.index()].union_with(&live)
+                };
+                if changed {
                     if !workqueue_set.contains(&pred) {
                         workqueue_set.insert(pred);
                         workqueue.push_back(pred);
@@ -352,12 +421,85 @@ impl<'a, F: Function> Env<'a, F> {
             self.liveins[block.index()] = live;
         }
 
+        // A sound payload is never live-in at a *foreign* arm of its
+        // region: liveness there means the value is realizably live
+        // through the body under another label (in flight to a later
+        // use), a shape the pass-A classification cannot always see
+        // (e.g. chained regions rotated by a loop). In packed mode
+        // such liveness re-enters the body and can escape past the
+        // definition (EntryLivein); in ambient mode the entry-edge
+        // filter would cut a live range that is actually needed.
+        // Report such roles for demotion; `ion::run` re-runs with
+        // them treated as ordinary flat values.
+        let mut demotions: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
+        if control_phi.active() {
+            for (r, region) in control_phi.regions.iter().enumerate() {
+                for &v in &control_phi.region_payload_vregs[r] {
+                    let Some(entry) = control_phi
+                        .payload_in_region(v as usize, r as u32)
+                        .map(|e| e.label)
+                    else {
+                        continue;
+                    };
+                    let live_at_foreign_arm = region.arm_of_label.iter().any(|(&label, &arm)| {
+                        label != entry && self.liveins[arm.index()].get(v as usize)
+                    });
+                    if live_at_foreign_arm {
+                        trace!(
+                            "control-phi payload v{} of region {} is live-in at a foreign \
+                             arm; demoting",
+                            v,
+                            r
+                        );
+                        demotions.push((r as u32, v));
+                    }
+                }
+            }
+        }
+        self.ctx.control_phi = control_phi;
+        self.ctx.control_phi_demotions = demotions;
+        if !self.ctx.control_phi_demotions.is_empty() {
+            return Err(RegAllocError::ControlPhi(
+                "payload demotion required; retrying",
+            ));
+        }
+
         // Check that there are no liveins to the entry block.
         if !self.liveins[self.func.entry_block().index()].is_empty() {
             trace!(
                 "non-empty liveins to entry block: {:?}",
                 self.liveins[self.func.entry_block().index()]
             );
+            // Second demotion net: packed payload liveness can escape
+            // past the definition along unrealizable label-mixed
+            // paths through *upstream* regions (where the value is
+            // legitimately context-universal). If any leaked vreg
+            // holds payload roles, demote them all and retry; such
+            // functions are flat-valid and allocate fine without the
+            // payload treatment.
+            let control_phi = &self.ctx.control_phi;
+            if control_phi.active() {
+                let mut demotions: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
+                for v in self.ctx.liveins[self.func.entry_block().index()].iter() {
+                    if let Some(entries) = control_phi.payload.get(&(v as u32)) {
+                        for e in entries.iter() {
+                            trace!(
+                                "control-phi payload v{} of region {} leaks to the function \
+                                 entry; demoting",
+                                v,
+                                e.region
+                            );
+                            demotions.push((e.region, v as u32));
+                        }
+                    }
+                }
+                if !demotions.is_empty() {
+                    self.ctx.control_phi_demotions = demotions;
+                    return Err(RegAllocError::ControlPhi(
+                        "payload demotion required; retrying",
+                    ));
+                }
+            }
             return Err(RegAllocError::EntryLivein);
         }
 
@@ -380,8 +522,12 @@ impl<'a, F: Function> Env<'a, F> {
         //
         // Invariant: a stale range may be present here; ranges are
         // only valid if `live.get(vreg)` is true.
+        let control_phi = core::mem::take(&mut self.ctx.control_phi);
         let mut vreg_ranges = core::mem::take(&mut self.ctx.scratch_vreg_ranges);
-        vreg_ranges.repopulate(self.func.num_vregs(), LiveRangeIndex::invalid());
+        vreg_ranges.repopulate(
+            control_phi.num_vregs_incl_pis().max(self.func.num_vregs()),
+            LiveRangeIndex::invalid(),
+        );
         let mut operand_rewrites = core::mem::take(&mut self.ctx.scratch_operand_rewrites);
 
         for i in (0..self.func.num_blocks()).rev() {
@@ -414,6 +560,23 @@ impl<'a, F: Function> Env<'a, F> {
                         // Include outgoing blockparams in the initial live set.
                         live.set(blockparam_out.index(), true);
                     }
+                }
+            }
+
+            // Record synthetic control-phi transfers as blockparam
+            // outs: payload→π on callsite→entry edges, π→payload on
+            // dispatch→arm edges. These flow through the ordinary
+            // blockparam machinery (bundle merging and edge-move
+            // insertion) unchanged.
+            if let Some(outs) = control_phi.outs.get(&block) {
+                for out in outs {
+                    self.blockparam_outs.push(BlockparamOut {
+                        to_vreg: VRegIndex::new(out.to_vreg as usize),
+                        to_block: out.to_block,
+                        from_block: block,
+                        from_vreg: VRegIndex::new(out.from_vreg as usize),
+                    });
+                    live.set(out.from_vreg as usize, true);
                 }
             }
 
@@ -729,6 +892,34 @@ impl<'a, F: Function> Env<'a, F> {
                     });
                 }
             }
+
+            // Synthetic control-phi "params": kill π vregs at region
+            // entries and payload vregs at arms (they receive their
+            // values over the matching edges), and record the
+            // receiving half of the synthetic transfers. Note that,
+            // unlike real blockparams, the receiving side has an
+            // entry only for edges that actually carry a source
+            // (labels with fewer payload slots simply leave the π
+            // slot undefined on their entry edge).
+            if let Some(kills) = control_phi.kills.get(&block) {
+                for &v in kills {
+                    debug_assert!(
+                        live.get(v as usize),
+                        "synthetic control-phi param v{v} must be live at block{}",
+                        block.index()
+                    );
+                    live.set(v as usize, false);
+                }
+            }
+            if let Some(ins) = control_phi.ins.get(&block) {
+                for in_ in ins {
+                    self.blockparam_ins.push(BlockparamIn {
+                        to_vreg: VRegIndex::new(in_.to_vreg as usize),
+                        to_block: block,
+                        from_block: in_.from_block,
+                    });
+                }
+            }
         }
 
         // Make ranges in each vreg and uses in each range appear in
@@ -767,6 +958,7 @@ impl<'a, F: Function> Env<'a, F> {
         self.output.stats.blockparam_outs_count = self.blockparam_outs.len();
         self.ctx.scratch_vreg_ranges = vreg_ranges;
         self.ctx.scratch_operand_rewrites = operand_rewrites;
+        self.ctx.control_phi = control_phi;
 
         Ok(())
     }

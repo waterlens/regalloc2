@@ -1616,6 +1616,9 @@ pub fn run<F: Function>(
     enable_ssa_checker: bool,
 ) -> Result<Output, RegAllocError> {
     if enable_ssa_checker {
+        // Fastalloc does not support control-phi regions (rejected in
+        // `lib.rs::check_control_phi_supported`), so plain SSA
+        // validation applies.
         validate_ssa(func, &CFGInfo::new(func)?)?;
     }
 
@@ -1631,6 +1634,7 @@ pub fn run<F: Function>(
     }
 
     Ok(Output {
+        control_phi_demotions: alloc::vec::Vec::new(),
         edits: env.state.edits,
         allocs: env.allocs.allocs,
         inst_alloc_offsets: env.allocs.inst_alloc_offsets,

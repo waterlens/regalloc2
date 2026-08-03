@@ -59,8 +59,15 @@ pub fn check(t: TestCase) {
     }
 
     CTX.with(|ctx| {
-        ion::run(func, &env, &mut *ctx.borrow_mut(), *annotate, *check_ssa)
-            .expect("regalloc did not succeed");
+        ion::run(
+            func,
+            &env,
+            &mut *ctx.borrow_mut(),
+            *annotate,
+            *check_ssa,
+            crate::ControlPhiMode::default(),
+        )
+        .expect("regalloc did not succeed");
 
         let mut checker = checker::Checker::new(func, &env);
         checker.prepare(&ctx.borrow().output);

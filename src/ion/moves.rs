@@ -78,6 +78,7 @@ impl<'a, F: Function> Env<'a, F> {
         trace!("blockparam_ins: {:?}", self.blockparam_ins);
         trace!("blockparam_outs: {:?}", self.blockparam_outs);
 
+        let control_phi = core::mem::take(&mut self.ctx.control_phi);
         let mut inserted_moves = InsertedMoves::default();
 
         // Now that all splits are done, we can pay the cost once to
@@ -234,15 +235,24 @@ impl<'a, F: Function> Env<'a, F> {
         let mut inter_block_sources: FxHashMap<Block, Allocation> = FxHashMap::default();
         let mut inter_block_dests = Vec::with_capacity(self.func.num_blocks());
 
+        // N.B.: the destination block is part of the key. For real
+        // blockparams `(from_block, to_vreg)` alone would be unique
+        // (a param vreg belongs to one block), but synthetic
+        // control-phi transfers can target the same vreg over a
+        // different edge of the same branch (a vreg that is both an
+        // arm blockparam and a payload of a sibling label), and the
+        // two transfers may carry different source allocations.
         #[derive(Hash, Eq, PartialEq)]
         struct BlockparamSourceKey {
             bits: u64,
+            to_block: Block,
         }
 
         impl BlockparamSourceKey {
-            fn new(from_block: Block, to_vreg: VRegIndex) -> Self {
+            fn new(from_block: Block, to_vreg: VRegIndex, to_block: Block) -> Self {
                 BlockparamSourceKey {
                     bits: u64_key(from_block.raw_u32(), to_vreg.raw_u32()),
+                    to_block,
                 }
             }
         }
@@ -260,7 +270,7 @@ impl<'a, F: Function> Env<'a, F> {
             }
 
             fn source(&self) -> BlockparamSourceKey {
-                BlockparamSourceKey::new(self.from_block, self.to_vreg)
+                BlockparamSourceKey::new(self.from_block, self.to_vreg, self.to_block)
             }
         }
 
@@ -428,7 +438,7 @@ impl<'a, F: Function> Env<'a, F> {
                                 to_vreg.index()
                             );
 
-                            let key = BlockparamSourceKey::new(from_block, to_vreg);
+                            let key = BlockparamSourceKey::new(from_block, to_vreg, to_block);
                             match block_param_sources.entry(key) {
                                 // As with inter-block moves, if the entry is already present we'll
                                 // try to prefer a register allocation.
@@ -546,6 +556,14 @@ impl<'a, F: Function> Env<'a, F> {
                             self.cfginfo.block_exit[pred.index()]
                         );
                         if range.contains_point(self.cfginfo.block_exit[pred.index()]) {
+                            continue;
+                        }
+
+                        // Ambient control-phi mode: a payload is
+                        // live-in at its region entry but flows only
+                        // from its own label's callsite; foreign
+                        // callsites carry no value for it.
+                        if control_phi.ambient_suppress(block, pred, vreg.index()) {
                             continue;
                         }
 
@@ -771,6 +789,8 @@ impl<'a, F: Function> Env<'a, F> {
         // Sort the debug-locations vector; we provide this
         // invariant to the client.
         self.output.debug_locations.sort_unstable();
+
+        self.ctx.control_phi = control_phi;
 
         inserted_moves
     }

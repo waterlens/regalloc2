@@ -8,9 +8,21 @@
 use alloc::vec;
 
 use crate::cfg::CFGInfo;
+use crate::control_phi::ControlPhiAnalysis;
 use crate::{Block, Function, FxHashSet, Inst, OperandKind, RegAllocError, VReg};
 
+/// Validate strict SSA on `f`, ignoring any control-phi regions.
 pub fn validate_ssa<F: Function>(f: &F, cfginfo: &CFGInfo) -> Result<(), RegAllocError> {
+    validate_ssa_with_control_phi(f, cfginfo, &ControlPhiAnalysis::default())
+}
+
+/// Validate SSA on `f`, accepting continuation-sensitive payload uses
+/// justified by the given control-phi analysis.
+pub(crate) fn validate_ssa_with_control_phi<F: Function>(
+    f: &F,
+    cfginfo: &CFGInfo,
+    control_phi: &ControlPhiAnalysis,
+) -> Result<(), RegAllocError> {
     // For every block param and inst def, check that this is the only def.
     let mut defined_in = vec![Block::invalid(); f.num_vregs()];
     for block in 0..f.num_blocks() {
@@ -67,6 +79,17 @@ pub fn validate_ssa<F: Function>(f: &F, cfginfo: &CFGInfo) -> Result<(), RegAllo
                                 local.contains(&operand.vreg())
                             } else {
                                 cfginfo.dominates(def_block, block)
+                                    // Continuation-sensitive payload
+                                    // uses: legal when the definition
+                                    // dominates the use in the
+                                    // summary-edge augmented graph,
+                                    // i.e. on every *realizable*
+                                    // path. (The client asserts arms
+                                    // are reached only from their own
+                                    // label's callsites; see
+                                    // `ControlPhiRegion`.)
+                                    || (control_phi.active()
+                                        && control_phi.justify_use(def_block, block))
                             };
                         if !okay {
                             trace!("Invalid use {:?}", operand.vreg());

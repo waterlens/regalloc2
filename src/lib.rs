@@ -44,6 +44,9 @@ type FxHashMap<K, V> = hashbrown::HashMap<K, V, BuildHasherDefault<FxHasher>>;
 type FxHashSet<V> = hashbrown::HashSet<V, BuildHasherDefault<FxHasher>>;
 
 pub(crate) mod cfg;
+pub(crate) mod control_phi;
+#[cfg(test)]
+mod control_phi_tests;
 pub(crate) mod domtree;
 pub(crate) mod fastalloc;
 pub mod indexset;
@@ -1352,6 +1355,19 @@ pub trait Function {
     fn allow_multiple_vreg_defs(&self) -> bool {
         false
     }
+
+    /// Shared-body ("control-phi") regions of this function, if any.
+    ///
+    /// See [`ControlPhiRegion`] for the structural contract. When
+    /// non-empty, the SSA validator accepts per-label payload uses
+    /// that flat dominance would reject, and liveness/allocation
+    /// treat payloads per [`ControlPhiMode`]. Only the `Ion`
+    /// algorithm supports regions. Vregs with multiple definitions
+    /// (under `allow_multiple_vreg_defs`) are never treated as
+    /// payloads.
+    fn control_phi_regions(&self) -> &[ControlPhiRegion] {
+        &[]
+    }
 }
 
 /// A position before or after an instruction at which we can make an
@@ -1599,6 +1615,13 @@ pub struct Output {
 
     /// Internal stats from the allocator.
     pub stats: ion::Stats,
+
+    /// Control-phi payload roles `(region, vreg)` that the allocator
+    /// demoted to ordinary flat handling because liveness proved the
+    /// value realizably live through the region body under another
+    /// label. The checker consumes this to mirror the allocator's
+    /// final classification.
+    pub control_phi_demotions: Vec<(u32, u32)>,
 }
 
 impl Output {
@@ -1638,6 +1661,77 @@ impl Output {
     }
 }
 
+/// A description of a shared-body ("control-phi") region.
+///
+/// A control-phi region is one physical copy of a block subgraph (the
+/// *body*) that is shared by several logical control paths which must
+/// resume differently. Each *callsite* block jumps to the body `entry`
+/// carrying a continuation label; the body's unique normal exit (the
+/// `dispatch` block) ends in a multiway branch that transfers control
+/// to the per-label *arm* block.
+///
+/// Declaring a region relaxes the SSA and liveness rules for
+/// *payload* values: values defined outside the body, live across
+/// exactly one label's callsite→arm span, and never referenced inside
+/// the body. Such a value's definition does not dominate its
+/// post-arm uses in the flat CFG, but the client asserts (and the
+/// allocator relies on) the following contract:
+///
+/// > Arm block `arms[ℓ]` is dynamically reachable from `dispatch`
+/// > only in executions that entered `entry` from the callsite
+/// > labeled `ℓ`.
+///
+/// Structural requirements (validated; violations are reported as
+/// [`RegAllocError::ControlPhi`]):
+///
+/// - `entry` and `dispatch` are members of `blocks`; bodies of
+///   distinct regions are disjoint; the body is reachable only
+///   through `entry`.
+/// - Every predecessor of `entry` is a callsite block listed in
+///   `callsites`, and every callsite block's unique successor is
+///   `entry`.
+/// - Every arm block's unique predecessor is `dispatch` (critical
+///   edges must already be split, per the usual input contract).
+/// - Labels are unique among callsites and unique among arms of one
+///   region. Two labels may share one arm *block*; payload treatment
+///   is then disabled for those labels (their values are handled
+///   flatly).
+/// - Body blocks may have ordinary edges to blocks outside the body
+///   (abnormal exits); values live over such edges are treated
+///   flatly.
+#[derive(Clone, Debug)]
+pub struct ControlPhiRegion {
+    /// The body's entry block.
+    pub entry: Block,
+    /// The body's unique normal exit block, terminated by the
+    /// multiway dispatch branch.
+    pub dispatch: Block,
+    /// All blocks of the body, including `entry` and `dispatch` (and
+    /// any body-internal edge blocks the client's lowering created).
+    pub blocks: Vec<Block>,
+    /// Callsite blocks entering the body: `(block, label)`.
+    pub callsites: Vec<(Block, u32)>,
+    /// Arm blocks resuming after the body: `(label, block)`.
+    pub arms: Vec<(u32, Block)>,
+}
+
+/// How the allocator treats payload values of control-phi regions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ControlPhiMode {
+    /// "Level 2": payload live ranges end at their callsite and
+    /// resume at their arm; internal per-slot carrier vregs span the
+    /// body and payloads of different labels coalesce into them.
+    /// Body register pressure is the *maximum* over labels of payload
+    /// counts (plus body-internal pressure).
+    #[default]
+    Packed,
+    /// "Level 1": payload live ranges cover the body in every
+    /// context (ambient), but liveness does not leak into foreign
+    /// callsites. Body register pressure is the *sum* over labels of
+    /// payload counts. Simpler, strictly more conservative.
+    Ambient,
+}
+
 /// An error that prevents allocation.
 #[derive(Clone, Debug)]
 #[cfg_attr(feature = "enable-serde", derive(Serialize, Deserialize))]
@@ -1670,6 +1764,8 @@ pub enum RegAllocError {
     /// Too many operands on a single instruction (beyond limit of
     /// 2^16 - 1).
     TooManyOperands,
+    /// Invalid or unsupported control-phi region description.
+    ControlPhi(&'static str),
 }
 
 impl core::fmt::Display for RegAllocError {
@@ -1693,9 +1789,28 @@ pub fn run<F: Function>(
             Ok(ctx.output)
         }
         Algorithm::Fastalloc => {
+            check_control_phi_supported(func, options)?;
             fastalloc::run(func, env, options.verbose_log, options.validate_ssa)
         }
     }
+}
+
+fn check_control_phi_supported<F: Function>(
+    func: &F,
+    options: &RegallocOptions,
+) -> Result<(), RegAllocError> {
+    if func.control_phi_regions().is_empty() {
+        return Ok(());
+    }
+    if let Algorithm::Fastalloc = options.algorithm {
+        return Err(RegAllocError::ControlPhi(
+            "control-phi regions are only supported by the Ion algorithm",
+        ));
+    }
+    // Note: `allow_multiple_vreg_defs` is permitted; vregs with more
+    // than one definition are simply excluded from payload
+    // classification (see `control_phi::ControlPhiAnalysis`).
+    Ok(())
 }
 
 /// Run the allocator with reusable context.
@@ -1707,8 +1822,16 @@ pub fn run_with_ctx<'a, F: Function>(
     options: &RegallocOptions,
     ctx: &'a mut Ctx,
 ) -> Result<&'a Output, RegAllocError> {
+    check_control_phi_supported(func, options)?;
     match options.algorithm {
-        Algorithm::Ion => ion::run(func, env, ctx, options.verbose_log, options.validate_ssa)?,
+        Algorithm::Ion => ion::run(
+            func,
+            env,
+            ctx,
+            options.verbose_log,
+            options.validate_ssa,
+            options.control_phi_mode,
+        )?,
         Algorithm::Fastalloc => {
             ctx.output = fastalloc::run(func, env, options.verbose_log, options.validate_ssa)?
         }
@@ -1734,6 +1857,10 @@ pub struct RegallocOptions {
 
     /// The register allocation algorithm to be used.
     pub algorithm: Algorithm,
+
+    /// How payload values of control-phi regions are allocated. Only
+    /// consulted when `Function::control_phi_regions` is non-empty.
+    pub control_phi_mode: ControlPhiMode,
 }
 
 pub(crate) trait VecExt<T> {
