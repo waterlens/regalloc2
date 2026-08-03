@@ -129,12 +129,14 @@ pub(crate) struct ControlPhiAnalysis {
     /// Packed mode: per-block synthetic receives at block start.
     pub ins: FxHashMap<Block, SmallVec<[SyntheticIn; 4]>>,
     /// Immediate dominators of the *summary-edge augmented graph*:
-    /// the flat CFG with every callsite→entry and dispatch→arm edge
-    /// removed and a summary edge callsiteℓ→armℓ added per callsite.
-    /// Realizable paths between blocks outside all bodies correspond
-    /// exactly to augmented paths, so dominance on this graph is
-    /// continuation-sensitive must-dominance for out-of-body
-    /// definitions and uses.
+    /// the flat CFG with every dispatch→arm edge removed, every
+    /// callsite→entry edge retained, and a summary edge
+    /// callsiteℓ→armℓ added per callsite. Realizable paths between
+    /// blocks outside all bodies correspond exactly to augmented paths,
+    /// so dominance on this graph is continuation-sensitive
+    /// must-dominance for out-of-body definitions and uses. Retaining
+    /// callsite→entry also makes augmented dominance a sound sufficient
+    /// condition when the use lies inside a body.
     pub aug_idom: Vec<Block>,
     /// Successors of the augmented graph, per block.
     aug_succs: Vec<Vec<Block>>,
@@ -193,6 +195,64 @@ impl ControlPhiAnalysis {
                 set.set(v as usize, false);
             }
         }
+    }
+
+    /// Payload roles disproved by final liveness because the payload
+    /// is live-in at an arm belonging to another label of its region.
+    ///
+    /// This is kept as a separate query so the allocator's
+    /// demote-and-retry safety boundary can be tested with adversarial
+    /// final-live-in sets independently of pass A's approximation.
+    pub fn foreign_arm_demotions(&self, liveins: &[IndexSet]) -> Vec<(u32, u32)> {
+        let mut demotions = Vec::new();
+        for (r, region) in self.regions.iter().enumerate() {
+            for &v in &self.region_payload_vregs[r] {
+                let Some(payload_label) = self
+                    .payload_in_region(v as usize, r as u32)
+                    .map(|e| e.label)
+                else {
+                    continue;
+                };
+                let live_at_foreign_arm = region.arm_of_label.iter().any(|(&label, &arm)| {
+                    label != payload_label && liveins[arm.index()].get(v as usize)
+                });
+                if live_at_foreign_arm {
+                    trace!(
+                        "control-phi payload v{} of region {} is live-in at a foreign \
+                         arm; demoting",
+                        v,
+                        r
+                    );
+                    demotions.push((r as u32, v));
+                }
+            }
+        }
+        demotions.sort_unstable();
+        demotions.dedup();
+        demotions
+    }
+
+    /// Payload roles held by values whose final liveness reaches the
+    /// function entry. All roles of each leaked payload value must be
+    /// demoted before retrying.
+    pub fn entry_leak_demotions(&self, entry_liveins: &IndexSet) -> Vec<(u32, u32)> {
+        let mut demotions = Vec::new();
+        for v in entry_liveins.iter() {
+            if let Some(entries) = self.payload.get(&(v as u32)) {
+                for e in entries {
+                    trace!(
+                        "control-phi payload v{} of region {} leaks to the function \
+                         entry; demoting",
+                        v,
+                        e.region
+                    );
+                    demotions.push((e.region, v as u32));
+                }
+            }
+        }
+        demotions.sort_unstable();
+        demotions.dedup();
+        demotions
     }
 
     /// Is the flat-dominance-violating use of a value defined in

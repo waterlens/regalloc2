@@ -427,31 +427,7 @@ impl<'a, F: Function> Env<'a, F> {
         // filter would cut a live range that is actually needed.
         // Report such roles for demotion; `ion::run` re-runs with
         // them treated as ordinary flat values.
-        let mut demotions: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
-        if control_phi.active() {
-            for (r, region) in control_phi.regions.iter().enumerate() {
-                for &v in &control_phi.region_payload_vregs[r] {
-                    let Some(entry) = control_phi
-                        .payload_in_region(v as usize, r as u32)
-                        .map(|e| e.label)
-                    else {
-                        continue;
-                    };
-                    let live_at_foreign_arm = region.arm_of_label.iter().any(|(&label, &arm)| {
-                        label != entry && self.liveins[arm.index()].get(v as usize)
-                    });
-                    if live_at_foreign_arm {
-                        trace!(
-                            "control-phi payload v{} of region {} is live-in at a foreign \
-                             arm; demoting",
-                            v,
-                            r
-                        );
-                        demotions.push((r as u32, v));
-                    }
-                }
-            }
-        }
+        let demotions = control_phi.foreign_arm_demotions(&self.liveins);
         self.ctx.control_phi = control_phi;
         self.ctx.control_phi_demotions = demotions;
         if !self.ctx.control_phi_demotions.is_empty() {
@@ -470,25 +446,22 @@ impl<'a, F: Function> Env<'a, F> {
             // past the definition along unrealizable label-mixed
             // paths through *upstream* regions (where the value is
             // legitimately context-universal). If any leaked vreg
-            // holds payload roles, demote them all and retry; such
-            // functions are flat-valid and allocate fine without the
-            // payload treatment.
+            // holds payload roles, demote them all and retry.
+            //
+            // This is a backstop, not a recovery. A leak here is never
+            // *caused* by the payload treatment: ambient mode only
+            // removes liveness, and packed mode only adds it at the
+            // callsites of a payload's own label — which the payload's
+            // definition already dominates whenever its use at the arm
+            // is flat-dominated. So a value reaching the entry here
+            // would reach it as an ordinary value too, and the retry
+            // re-reports `EntryLivein`. The round buys attribution (the
+            // leak is in the input, not in our classification) and
+            // graceful degradation should that invariant ever break.
             let control_phi = &self.ctx.control_phi;
             if control_phi.active() {
-                let mut demotions: alloc::vec::Vec<(u32, u32)> = alloc::vec::Vec::new();
-                for v in self.ctx.liveins[self.func.entry_block().index()].iter() {
-                    if let Some(entries) = control_phi.payload.get(&(v as u32)) {
-                        for e in entries.iter() {
-                            trace!(
-                                "control-phi payload v{} of region {} leaks to the function \
-                                 entry; demoting",
-                                v,
-                                e.region
-                            );
-                            demotions.push((e.region, v as u32));
-                        }
-                    }
-                }
+                let demotions = control_phi
+                    .entry_leak_demotions(&self.ctx.liveins[self.func.entry_block().index()]);
                 if !demotions.is_empty() {
                     self.ctx.control_phi_demotions = demotions;
                     return Err(RegAllocError::ControlPhi(

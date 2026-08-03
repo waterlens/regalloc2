@@ -7,6 +7,12 @@
 //! both `Packed` (Level 2) and `Ambient` (Level 1) payload modes.
 
 use crate::checker::Checker;
+use crate::control_phi::ControlPhiAnalysis;
+use crate::indexset::IndexSet;
+use crate::{
+    ion::{data_structures::Env, publish_control_phi_demotions, Ctx},
+    FxHashSet,
+};
 use crate::{
     Algorithm, Block, ControlPhiMode, ControlPhiRegion, Function, Inst, InstRange, MachineEnv,
     Operand, Output, PReg, PRegSet, RegAllocError, RegClass, RegallocOptions, VReg,
@@ -227,6 +233,40 @@ fn run_and_check(
 
 const BOTH_MODES: [ControlPhiMode; 2] = [ControlPhiMode::Packed, ControlPhiMode::Ambient];
 
+/// Outcome of one real allocation attempt, stopped at the end of
+/// liveness: what `Env::init` returned, the demotion set a safety net
+/// produced from the **final** (pass-B) liveness, and the foreign-arm
+/// net's own verdict on that same liveness.
+///
+/// The last field is what lets a test attribute a demotion to one net
+/// or the other: the foreign-arm net runs first, so a non-empty
+/// demotion set alongside an empty `foreign_arm` verdict can only have
+/// come from the entry-leak net.
+struct InitAttempt {
+    result: Result<(), RegAllocError>,
+    demotions: Vec<(u32, u32)>,
+    foreign_arm: Vec<(u32, u32)>,
+}
+
+/// Run the real pipeline (CFG analysis, pass-A classification, pass-B
+/// liveness, live-range construction) for a single attempt, with no
+/// roles pre-demoted. Unlike feeding the nets a hand-built live-in
+/// set, this exercises them exactly as `ion::run` does.
+fn init_once(f: &TestFunc, menv: &MachineEnv, mode: ControlPhiMode) -> InitAttempt {
+    let mut ctx = Ctx::default();
+    ctx.cfginfo.init(f, &mut ctx.cfginfo_ctx).unwrap();
+    ctx.control_phi = ControlPhiAnalysis::compute(f, mode, &FxHashSet::default()).unwrap();
+    let mut env = Env::new(f, menv, &mut ctx);
+    let result = env.init();
+    let foreign_arm = env.ctx.control_phi.foreign_arm_demotions(&env.ctx.liveins);
+    let demotions = env.ctx.control_phi_demotions.clone();
+    InitAttempt {
+        result,
+        demotions,
+        foreign_arm,
+    }
+}
+
 // ---------------------------------------------------------------
 // Shapes.
 // ---------------------------------------------------------------
@@ -375,6 +415,284 @@ fn basic_shape_sanity_check_inst_numbering() {
             "bad use index for {}",
             v
         );
+    }
+}
+
+/// Exercise the proactive demotion boundary with an adversarial final
+/// liveness result. Pass A classifies `p1` as label 0's payload; if a
+/// later/final liveness computation finds it live at label 1's arm,
+/// the role must be demoted and published for the checker.
+#[test]
+fn foreign_arm_safety_net_detects_and_publishes_demotion() {
+    for mode in BOTH_MODES {
+        let shape = basic_shape();
+        let analysis = ControlPhiAnalysis::compute(&shape.f, mode, &FxHashSet::default()).unwrap();
+        let p1 = shape.p1.0;
+        let payload = analysis.payload_in_region(p1.vreg(), 0).unwrap();
+        let foreign_arm = analysis.regions[0]
+            .arm_of_label
+            .iter()
+            .find_map(|(&label, &arm)| (label != payload.label).then_some(arm))
+            .unwrap();
+
+        let mut final_liveins: Vec<IndexSet> =
+            (0..shape.f.num_blocks()).map(|_| IndexSet::new()).collect();
+        final_liveins[foreign_arm.index()].set(p1.vreg(), true);
+
+        let detected = analysis.foreign_arm_demotions(&final_liveins);
+        assert_eq!(detected, vec![(0, p1.vreg() as u32)]);
+
+        let mut out = Output::default();
+        publish_control_phi_demotions(&mut out, detected.into_iter().collect());
+        assert_eq!(out.control_phi_demotions, vec![(0, p1.vreg() as u32)]);
+        assert!(!out.control_phi_demotions.is_empty());
+    }
+}
+
+/// Exercise the reactive entry-leak boundary. Any payload value that
+/// reaches the function entry loses all of its region roles before
+/// retry, and the complete set is published for checker preparation.
+#[test]
+fn entry_leak_safety_net_detects_and_publishes_demotions() {
+    for mode in BOTH_MODES {
+        let shape = basic_shape();
+        let analysis = ControlPhiAnalysis::compute(&shape.f, mode, &FxHashSet::default()).unwrap();
+        let payloads = [shape.p1.0, shape.q1.0];
+        let mut entry_liveins = IndexSet::new();
+        for payload in payloads {
+            entry_liveins.set(payload.vreg(), true);
+        }
+
+        let detected = analysis.entry_leak_demotions(&entry_liveins);
+        let expected = payloads
+            .iter()
+            .map(|v| (0, v.vreg() as u32))
+            .collect::<Vec<_>>();
+        assert_eq!(detected, expected);
+
+        let mut out = Output::default();
+        publish_control_phi_demotions(&mut out, detected.into_iter().collect());
+        assert_eq!(out.control_phi_demotions, expected);
+        assert!(!out.control_phi_demotions.is_empty());
+    }
+}
+
+/// Two sibling regions, `A` rotated into `B`, arranged so that pass A
+/// genuinely misclassifies a value and only the *final* liveness can
+/// see it. This drives the foreign-arm net through the real allocator
+/// pipeline rather than through an injected live-in set.
+///
+/// ```text
+/// b0:   def v; -> ca0, ca1, cb2
+/// ca0:  -> ea            (A callsite, label 0)
+/// ca1:  -> ea            (A callsite, label 1)
+/// ea:   body entry       (A body)
+/// da:   dispatch -> aa0, aa1
+/// aa0:  use v; -> cb1    (A arm, label 0)
+/// aa1:  -> cb0           (A arm, label 1)
+/// cb0/cb1/cb2: -> eb     (B callsites, labels 0/1/2)
+/// eb:   body entry       (B body)
+/// db:   dispatch -> ab0, ab1
+/// ab0:  -> ret           (B arm, label 0)
+/// ab1:  use v; -> ret    (B arm, labels 1 *and* 2)
+/// ```
+///
+/// Pass A walks the augmented graph, where an arm is reachable only
+/// from its own label's callsites and a dispatch reaches no arm at
+/// all. From `aa1` it can therefore reach `cb0`, `eb`, `db` — but
+/// never `ab1`, so it never sees the second use of `v` and concludes
+/// that `v` lives exactly across `ca0 → aa0`: a payload of `(A, 0)`.
+///
+/// That is wrong. `B` is entered from `A`'s *label-1* arm and `v` is
+/// used past `B`'s exit, so `v` is realizably live through `A`'s body
+/// under label 1 as well. `v` escapes `B`'s own payload treatment
+/// because `B`'s labels 1 and 2 share an arm block, which disables
+/// payload classification there — so neither packed mode's synthetic
+/// transfers nor ambient mode's entry-edge filter cut it, and the flat
+/// pass-B liveness carries `v` back into `aa1`, `A`'s foreign arm.
+///
+/// Treating `v` as a payload would leave it undefined on the label-1
+/// path (packed: it is only delivered at `aa0`; ambient: the
+/// entry-edge filter cuts a range that is genuinely needed — the
+/// silent hole). The net must demote it, publish the demotion, and the
+/// retry must then allocate a checker-clean result.
+#[test]
+fn foreign_arm_net_demotes_pass_a_misclassification_end_to_end() {
+    for mode in BOTH_MODES {
+        let mut b = TestFunc::builder();
+        let b0 = b.block();
+        let ca0 = b.block();
+        let ca1 = b.block();
+        let ea = b.block();
+        let da = b.block();
+        let aa0 = b.block();
+        let aa1 = b.block();
+        let cb0 = b.block();
+        let cb1 = b.block();
+        let cb2 = b.block();
+        let eb = b.block();
+        let db = b.block();
+        let ab0 = b.block();
+        let ab1 = b.block();
+        let ret = b.block();
+
+        let v = b.vreg(RegClass::Int);
+        let ka0 = b.vreg(RegClass::Int);
+        let ka1 = b.vreg(RegClass::Int);
+        let ka = b.vreg(RegClass::Int);
+        let ta = b.vreg(RegClass::Int);
+        let ra = b.vreg(RegClass::Int);
+        let pa0 = b.vreg(RegClass::Int);
+        let pa1 = b.vreg(RegClass::Int);
+        let x = b.vreg(RegClass::Int);
+        let y = b.vreg(RegClass::Int);
+        let kb0 = b.vreg(RegClass::Int);
+        let kb1 = b.vreg(RegClass::Int);
+        let kb2 = b.vreg(RegClass::Int);
+        let kb = b.vreg(RegClass::Int);
+        let tb = b.vreg(RegClass::Int);
+        let rb = b.vreg(RegClass::Int);
+        let qb0 = b.vreg(RegClass::Int);
+        let qb1 = b.vreg(RegClass::Int);
+        let w = b.vreg(RegClass::Int);
+        let m = b.vreg(RegClass::Int);
+
+        b.inst(b0, &[Operand::reg_def(v)]);
+        b.branch(b0);
+        b.edge(b0, ca0, &[]);
+        b.edge(b0, ca1, &[]);
+        b.edge(b0, cb2, &[]);
+
+        b.inst(ca0, &[Operand::reg_def(ka0)]);
+        b.branch(ca0);
+        b.edge(ca0, ea, &[ka0]);
+
+        b.inst(ca1, &[Operand::reg_def(ka1)]);
+        b.branch(ca1);
+        b.edge(ca1, ea, &[ka1]);
+
+        b.params(ea, &[ka]);
+        b.inst(ea, &[Operand::reg_def(ta), Operand::reg_use(ka)]);
+        b.branch(ea);
+        b.edge(ea, da, &[]);
+
+        b.inst(da, &[Operand::reg_def(ra), Operand::reg_use(ta)]);
+        b.branch(da);
+        b.edge(da, aa0, &[ra]);
+        b.edge(da, aa1, &[ra]);
+
+        // Region A, label 0: the (mis)classified payload use.
+        b.params(aa0, &[pa0]);
+        b.inst(
+            aa0,
+            &[
+                Operand::reg_def(x),
+                Operand::reg_use(pa0),
+                Operand::reg_use(v),
+            ],
+        );
+        b.branch(aa0);
+        b.edge(aa0, cb1, &[]);
+
+        // Region A, label 1: rotates into region B.
+        b.params(aa1, &[pa1]);
+        b.inst(aa1, &[Operand::reg_def(y), Operand::reg_use(pa1)]);
+        b.branch(aa1);
+        b.edge(aa1, cb0, &[]);
+
+        b.inst(cb0, &[Operand::reg_def(kb0), Operand::reg_use(y)]);
+        b.branch(cb0);
+        b.edge(cb0, eb, &[kb0]);
+
+        b.inst(cb1, &[Operand::reg_def(kb1), Operand::reg_use(x)]);
+        b.branch(cb1);
+        b.edge(cb1, eb, &[kb1]);
+
+        b.inst(cb2, &[Operand::reg_def(kb2)]);
+        b.branch(cb2);
+        b.edge(cb2, eb, &[kb2]);
+
+        b.params(eb, &[kb]);
+        b.inst(eb, &[Operand::reg_def(tb), Operand::reg_use(kb)]);
+        b.branch(eb);
+        b.edge(eb, db, &[]);
+
+        b.inst(db, &[Operand::reg_def(rb), Operand::reg_use(tb)]);
+        b.branch(db);
+        b.edge(db, ab0, &[rb]);
+        b.edge(db, ab1, &[rb]);
+
+        b.params(ab0, &[qb0]);
+        b.branch(ab0);
+        b.edge(ab0, ret, &[qb0]);
+
+        // Region B, labels 1 and 2 share this arm, so payload
+        // classification is disabled here and `v` stays ordinary.
+        b.params(ab1, &[qb1]);
+        b.inst(
+            ab1,
+            &[
+                Operand::reg_def(w),
+                Operand::reg_use(qb1),
+                Operand::reg_use(v),
+            ],
+        );
+        b.branch(ab1);
+        b.edge(ab1, ret, &[w]);
+
+        b.params(ret, &[m]);
+        b.ret(ret, &[Operand::reg_use(m)]);
+
+        b.region(
+            ea,
+            da,
+            &[ea, da],
+            &[(ca0, 0), (ca1, 1)],
+            &[(0, aa0), (1, aa1)],
+        );
+        b.region(
+            eb,
+            db,
+            &[eb, db],
+            &[(cb0, 0), (cb1, 1), (cb2, 2)],
+            &[(0, ab0), (1, ab1), (2, ab1)],
+        );
+        let f = b.finish();
+
+        // Pass A must actually make the mistake, otherwise the net is
+        // not what this test is exercising.
+        let analysis = ControlPhiAnalysis::compute(&f, mode, &FxHashSet::default()).unwrap();
+        let payload = analysis
+            .payload_in_region(v.vreg(), 0)
+            .unwrap_or_else(|| panic!("pass A did not classify v as a payload in mode {:?}", mode));
+        assert_eq!(payload.label, 0);
+
+        // The real pass-B liveness must trip the *foreign-arm* net.
+        let attempt = init_once(&f, &env(8), mode);
+        assert!(
+            matches!(attempt.result, Err(RegAllocError::ControlPhi(_))),
+            "expected a demotion request in mode {:?}, got {:?}",
+            mode,
+            attempt.result
+        );
+        assert_eq!(
+            attempt.foreign_arm,
+            vec![(0, v.vreg() as u32)],
+            "the foreign-arm net did not fire in mode {:?}",
+            mode
+        );
+        assert_eq!(attempt.demotions, attempt.foreign_arm);
+
+        // End-to-end: the retry then succeeds, the demotion is
+        // published for the checker, and the checker validates it.
+        let out = run_and_check(&f, &env(8), mode).unwrap();
+        assert_eq!(
+            out.control_phi_demotions,
+            vec![(0, v.vreg() as u32)],
+            "foreign-arm demotion not published in mode {:?}",
+            mode
+        );
+        assert!(!out.control_phi_demotions.is_empty());
     }
 }
 
@@ -1058,6 +1376,58 @@ fn payload_use_below_merge_is_rejected() {
     }
 }
 
+/// A "payload" defined in callsite B but consumed under arm A: its
+/// definition does not dominate the label-0 callsite, so its liveness
+/// escapes past the definition and reaches the function entry.
+/// Returns the function and the offending vreg.
+fn escaping_payload_shape() -> (TestFunc, VReg) {
+    let mut b = TestFunc::builder();
+    let b0 = b.block();
+    let b1 = b.block();
+    let b2 = b.block();
+    let b3 = b.block();
+    let b5 = b.block();
+    let b6 = b.block();
+    let b7 = b.block();
+
+    let ka = b.vreg(RegClass::Int);
+    let kb = b.vreg(RegClass::Int);
+    let k = b.vreg(RegClass::Int);
+    let p1 = b.vreg(RegClass::Int);
+
+    b.branch(b0);
+    b.edge(b0, b1, &[]);
+    b.edge(b0, b2, &[]);
+
+    b.inst(b1, &[Operand::reg_def(ka)]);
+    b.branch(b1);
+    b.edge(b1, b3, &[ka]);
+
+    b.inst(b2, &[Operand::reg_def(kb)]);
+    b.inst(b2, &[Operand::reg_def(p1)]);
+    b.branch(b2);
+    b.edge(b2, b3, &[kb]);
+
+    b.params(b3, &[k]);
+    b.branch(b3);
+    b.edge(b3, b5, &[]);
+    b.edge(b3, b6, &[]);
+
+    let x = b.vreg(RegClass::Int);
+    b.inst(b5, &[Operand::reg_def(x), Operand::reg_use(p1)]);
+    b.branch(b5);
+    b.edge(b5, b7, &[]);
+
+    b.branch(b6);
+    b.edge(b6, b7, &[]);
+
+    b.ret(b7, &[]);
+
+    b.region(b3, b3, &[b3], &[(b1, 0), (b2, 1)], &[(0, b5), (1, b6)]);
+
+    (b.finish(), p1)
+}
+
 /// A payload whose def does not dominate its own callsite is invalid;
 /// the validator rejects it, and with validation off, liveness still
 /// fails cleanly (entry live-in) rather than panicking.
@@ -1065,52 +1435,7 @@ fn payload_use_below_merge_is_rejected() {
 fn payload_def_not_dominating_callsite_is_rejected() {
     for mode in BOTH_MODES {
         for validate in [true, false] {
-            let mut b = TestFunc::builder();
-            let b0 = b.block();
-            let b1 = b.block();
-            let b2 = b.block();
-            let b3 = b.block();
-            let b5 = b.block();
-            let b6 = b.block();
-            let b7 = b.block();
-
-            let ka = b.vreg(RegClass::Int);
-            let kb = b.vreg(RegClass::Int);
-            let k = b.vreg(RegClass::Int);
-            // "Payload" defined in callsite B but consumed under arm A.
-            let p1 = b.vreg(RegClass::Int);
-
-            b.branch(b0);
-            b.edge(b0, b1, &[]);
-            b.edge(b0, b2, &[]);
-
-            b.inst(b1, &[Operand::reg_def(ka)]);
-            b.branch(b1);
-            b.edge(b1, b3, &[ka]);
-
-            b.inst(b2, &[Operand::reg_def(kb)]);
-            b.inst(b2, &[Operand::reg_def(p1)]);
-            b.branch(b2);
-            b.edge(b2, b3, &[kb]);
-
-            b.params(b3, &[k]);
-            b.branch(b3);
-            b.edge(b3, b5, &[]);
-            b.edge(b3, b6, &[]);
-
-            let x = b.vreg(RegClass::Int);
-            b.inst(b5, &[Operand::reg_def(x), Operand::reg_use(p1)]);
-            b.branch(b5);
-            b.edge(b5, b7, &[]);
-
-            b.branch(b6);
-            b.edge(b6, b7, &[]);
-
-            b.ret(b7, &[]);
-
-            b.region(b3, b3, &[b3], &[(b1, 0), (b2, 1)], &[(0, b5), (1, b6)]);
-
-            let f = b.finish();
+            let (f, _) = escaping_payload_shape();
             let opts = RegallocOptions {
                 validate_ssa: validate,
                 algorithm: Algorithm::Ion,
@@ -1125,6 +1450,59 @@ fn payload_def_not_dominating_callsite_is_rejected() {
                 ),
             }
         }
+    }
+}
+
+/// Drive the *entry-leak* net through the real pipeline and assert the
+/// demotion set it produces from the final liveness.
+///
+/// The foreign-arm net runs first and stays silent here — the escaping
+/// value is not live at any arm of a foreign label — so a non-empty
+/// demotion set can only have come from the entry-leak net. Both modes
+/// leak, by different routes: packed mode forces the payload live at
+/// every callsite of its label via the synthetic payload→π transfer,
+/// while ambient mode keeps it live across its own label's callsite
+/// through the entry-edge filter. Either way the value escapes past
+/// its definition and all of its roles must be demoted before retry.
+#[test]
+fn entry_leak_net_demotes_escaping_payload_end_to_end() {
+    for mode in BOTH_MODES {
+        let (f, p1) = escaping_payload_shape();
+
+        // Pass A must classify the value as a payload, otherwise the
+        // net is not what this test is exercising.
+        let analysis = ControlPhiAnalysis::compute(&f, mode, &FxHashSet::default()).unwrap();
+        assert!(
+            analysis.payload_in_region(p1.vreg(), 0).is_some(),
+            "pass A did not classify p1 as a payload in mode {:?}",
+            mode
+        );
+
+        let attempt = init_once(&f, &env(8), mode);
+        assert!(
+            matches!(attempt.result, Err(RegAllocError::ControlPhi(_))),
+            "expected a demotion request in mode {:?}, got {:?}",
+            mode,
+            attempt.result
+        );
+        assert!(
+            attempt.foreign_arm.is_empty(),
+            "expected the entry-leak net, but the foreign-arm net fired in mode {:?}: {:?}",
+            mode,
+            attempt.foreign_arm
+        );
+        assert_eq!(
+            attempt.demotions,
+            vec![(0, p1.vreg() as u32)],
+            "entry-leak demotion set wrong in mode {:?}",
+            mode
+        );
+        assert!(!attempt.demotions.is_empty());
+
+        // Retrying with the role demoted must not re-classify it.
+        let demoted: FxHashSet<(u32, u32)> = attempt.demotions.iter().copied().collect();
+        let retried = ControlPhiAnalysis::compute(&f, mode, &demoted).unwrap();
+        assert!(retried.payload_in_region(p1.vreg(), 0).is_none());
     }
 }
 

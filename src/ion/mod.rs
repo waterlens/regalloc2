@@ -14,7 +14,7 @@
 //! its design.
 
 use crate::ssa::validate_ssa_with_control_phi;
-use crate::{Function, MachineEnv, PReg, RegAllocError, RegClass, VecExt};
+use crate::{Function, MachineEnv, Output, PReg, RegAllocError, RegClass, VecExt};
 pub(crate) mod data_structures;
 pub use data_structures::Ctx;
 pub use data_structures::Stats;
@@ -34,6 +34,18 @@ use smallvec::smallvec;
 pub(crate) mod dump;
 pub(crate) mod moves;
 pub(crate) mod spill;
+
+/// Publish a retry loop's final demotion set in deterministic order.
+/// Kept as one operation so the checker-facing `Output` contract is
+/// covered by the demotion safety-net tests.
+pub(crate) fn publish_control_phi_demotions(
+    output: &mut Output,
+    demoted: crate::FxHashSet<(u32, u32)>,
+) {
+    let mut demoted: alloc::vec::Vec<(u32, u32)> = demoted.into_iter().collect();
+    demoted.sort_unstable();
+    output.control_phi_demotions = demoted;
+}
 
 impl<'a, F: Function> Env<'a, F> {
     pub(crate) fn new(func: &'a F, env: &'a MachineEnv, ctx: &'a mut Ctx) -> Self {
@@ -152,9 +164,7 @@ pub fn run<F: Function>(
         env.dump_results();
     }
 
-    let mut demoted: alloc::vec::Vec<(u32, u32)> = demoted.into_iter().collect();
-    demoted.sort_unstable();
-    ctx.output.control_phi_demotions = demoted;
+    publish_control_phi_demotions(&mut ctx.output, demoted);
     ctx.output.edits.extend(edits.drain_edits());
 
     Ok(())
